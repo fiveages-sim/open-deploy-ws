@@ -413,24 +413,42 @@ download_deb_for_package() {
 }
 
 diagnose_install_failure() {
-  local deb_file="$1" log_file="$2"
-  local pkg missing_deps=() line dep
+  local log_file="$1"
+  shift
+  local deb_files=("$@")
+  local deb_file pkg missing_deps=() included_pkgs=() line dep found
 
-  pkg="$(dpkg-deb -f "$deb_file" Package 2>/dev/null || true)"
-  [[ -z "$pkg" ]] && pkg="$(basename "$deb_file")"
+  for deb_file in "${deb_files[@]}"; do
+    pkg="$(dpkg-deb -f "$deb_file" Package 2>/dev/null || true)"
+    [[ -n "$pkg" ]] && included_pkgs+=("$pkg")
+  done
 
-  if grep -qE 'held broken packages|unmet dependencies|is not installable|Depends:' "$log_file"; then
+  if grep -qE 'held broken packages|unmet dependencies|is not installable|Depends:|未满足的依赖|依赖:|无法安装|破坏了软件包' "$log_file"; then
     print_error "apt 依赖无法满足（通常不是 deb 缓存损坏）"
     while IFS= read -r line; do
       print_error "  ${line}"
-    done < <(grep -E 'Depends:|but it is not|held broken|unmet dependencies|packages have unmet' "$log_file" | sed 's/^[[:space:]]*//' | uniq)
+    done < <(grep -E 'Depends:|but it is not|held broken|unmet dependencies|packages have unmet|依赖:|未满足的依赖|但是 .* 正要被安装|破坏了软件包' "$log_file" | sed 's/^[[:space:]]*//' | uniq)
 
-    if [[ -n "$pkg" ]]; then
+    if grep -qE "ros-${ROS_DISTRO}-(pinocchio|coal|hpp-fcl)" "$log_file"; then
+      print_warn "检测到 pinocchio/coal ABI 版本约束不匹配（该 deb 锁定了打包时的上游 X.Y.Z 版本）："
+      print_info "  1. 请先执行 sudo apt-get update 后重试（允许 apt 自动升级到 deb 要求的版本）"
+      print_info "  2. 查看当前源版本: apt-cache policy ros-${ROS_DISTRO}-pinocchio ros-${ROS_DISTRO}-coal"
+      print_info "  3. 若 ROS 官方源已升级到更新版本且不再提供旧版，请升级 deb_versions.conf 中的 release tag（或使用 latest）"
+      print_info "  4. 若之前已安装旧版核心 deb，请勿单独 --only 升级其中一个，改为一并升级 ocs2/common/arms"
+    fi
+
+    for pkg in "${included_pkgs[@]}"; do
       while IFS= read -r dep; do
         [[ -z "$dep" ]] && continue
-        is_pkg_installed "$dep" || missing_deps+=("$dep")
+        is_pkg_installed "$dep" && continue
+        found=0
+        for p in "${included_pkgs[@]}"; do
+          [[ "$p" == "$dep" ]] && { found=1; break; }
+        done
+        [[ "$found" -eq 1 ]] && continue
+        missing_deps+=("$dep")
       done < <(core_deb_required_prefixes "$pkg")
-    fi
+    done
     if [[ ${#missing_deps[@]} -gt 0 ]]; then
       print_error "缺少需从 GitHub Release 安装的本地依赖: ${missing_deps[*]}"
       print_info "请重新运行安装（脚本会自动补齐），或手动: scripts/install_core_debs.sh --only ocs2,common,arms"
@@ -440,14 +458,23 @@ diagnose_install_failure() {
   return 1
 }
 
-install_deb() {
-  local deb_file="$1"
-  local log_file rc=0
+install_debs() {
+  local deb_files=("$@")
+  local log_file rc=0 deb_file
 
-  print_info "安装 ${deb_file} ..."
+  print_info "刷新 apt 索引 (apt-get update)..."
+  if ! apt_run update; then
+    print_warn "apt-get update 失败，将继续尝试安装（若因索引过期导致 pinocchio/coal 版本不满足，请检查网络后重试）"
+  fi
+
+  print_info "批量安装 ${#deb_files[@]} 个核心 deb 包（单次 apt 事务以支持跨 pinocchio/coal 版本联合升级）："
+  for deb_file in "${deb_files[@]}"; do
+    print_info "  - ${deb_file}"
+  done
+
   log_file="$(mktemp)"
   # apt 进度仍输出到终端；同时保留日志用于诊断
-  apt_run install -y "$deb_file" 2>&1 | tee "$log_file"
+  apt_run install -y "${deb_files[@]}" 2>&1 | tee "$log_file"
   rc=${PIPESTATUS[0]}
 
   if [[ "$rc" -eq 0 ]]; then
@@ -455,19 +482,21 @@ install_deb() {
     return 0
   fi
 
-  if diagnose_install_failure "$deb_file" "$log_file"; then
-    print_warn "保留 deb 缓存以便修复依赖后重试: ${deb_file}"
+  if diagnose_install_failure "$log_file" "${deb_files[@]}"; then
+    print_warn "保留 deb 缓存以便修复依赖后重试"
     rm -f "$log_file"
     return 1
   fi
 
-  if ! is_valid_deb_file "$deb_file"; then
-    print_warn "安装失败且 deb 校验失败，删除可能损坏的缓存: ${deb_file}"
-    rm -f "$deb_file" "${deb_file}.part"
-  else
-    print_error "安装失败（已保留有效缓存）: ${deb_file}"
-    print_error "请检查上方 apt 输出；若为权限/锁问题，关闭其他 apt 进程后重试"
-  fi
+  for deb_file in "${deb_files[@]}"; do
+    if ! is_valid_deb_file "$deb_file"; then
+      print_warn "安装失败且 deb 校验失败，删除可能损坏的缓存: ${deb_file}"
+      rm -f "$deb_file" "${deb_file}.part"
+    else
+      print_error "安装失败（已保留有效缓存）: ${deb_file}"
+    fi
+  done
+  print_error "请检查上方 apt 输出；若为权限/锁问题，关闭其他 apt 进程后重试"
   rm -f "$log_file"
   return 1
 }
@@ -496,6 +525,7 @@ fi
 echo "" >&2
 
 installed=()
+deb_paths=()
 step=0
 total_to_install=0
 for spec in "${DEB_SPECS[@]}"; do
@@ -519,15 +549,17 @@ for spec in "${DEB_SPECS[@]}"; do
   fi
 
   step=$((step + 1))
-  print_info "[${step}/${total_to_install}] 处理 ${prefix} ..."
+  print_info "[${step}/${total_to_install}] 准备 ${prefix} ..."
   deb_path="$(download_deb_for_package "$prefix" "$tag" "$primary_repo")" || exit 1
-  install_deb "$deb_path" || {
-    print_error "安装 ${prefix} 失败"
-    exit 1
-  }
+  deb_paths+=("$deb_path")
   installed+=("$prefix")
   echo "" >&2
 done
+
+install_debs "${deb_paths[@]}" || {
+  print_error "核心 deb 批量安装失败"
+  exit 1
+}
 
 print_info "=========================================="
 print_info "核心 deb 包安装完成："
