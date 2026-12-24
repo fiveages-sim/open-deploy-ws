@@ -18,9 +18,9 @@ github_curl() {
   local token
   token="$(resolve_github_api_token || true)"
   if [ -n "$token" ]; then
-    curl -fsSL -H "Authorization: Bearer ${token}" -H "Accept: application/vnd.github+json" "$@"
+    curl -fsSL --connect-timeout 10 --max-time 20 -H "Authorization: Bearer ${token}" -H "Accept: application/vnd.github+json" "$@"
   else
-    curl -fsSL "$@"
+    curl -fsSL --connect-timeout 10 --max-time 20 "$@"
   fi
 }
 
@@ -150,7 +150,7 @@ for a in data.get('assets', []):
     return 0
   fi
   print_warn "  GitHub API 不可用，改从 Release 页面解析 deb 列表（${repo}@${tag}）" >&2
-  curl -fsSL "https://github.com/${repo}/releases/expanded_assets/${tag}" 2>/dev/null \
+  curl -fsSL --connect-timeout 10 --max-time 20 "https://github.com/${repo}/releases/expanded_assets/${tag}" 2>/dev/null \
     | grep -oE '[A-Za-z0-9._~-]+\.deb' \
     | sort -u
 }
@@ -174,7 +174,7 @@ release_exists() {
   local code
   code="$(github_curl -o /dev/null -w '%{http_code}' "https://api.github.com/repos/${repo}/releases/tags/${tag}" 2>/dev/null || true)"
   [[ "$code" == "200" ]] && return 0
-  code="$(curl -fsSL -o /dev/null -w '%{http_code}' "https://github.com/${repo}/releases/tag/${tag}" 2>/dev/null || true)"
+  code="$(curl -fsSL --connect-timeout 10 --max-time 20 -o /dev/null -w '%{http_code}' "https://github.com/${repo}/releases/tag/${tag}" 2>/dev/null || true)"
   [[ "$code" == "200" ]]
 }
 
@@ -207,7 +207,7 @@ for r in releases:
     return 0
   fi
   # 无 token 时 API 常 403；用 /releases/latest 重定向解析 tag（GitHub 稳定版）
-  tag="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest" 2>/dev/null \
+  tag="$(curl -fsSL --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest" 2>/dev/null \
     | sed -n 's|.*/tag/||p')"
   if [[ -n "$tag" ]]; then
     print_warn "  GitHub API 限流，已通过 releases/latest 解析 tag: ${tag}" >&2

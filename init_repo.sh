@@ -3,11 +3,13 @@
 # CARM CVTE ROS2 部署工作空间初始化脚本
 # 功能：逐模块 source/deb 初始化子模块，下载并安装核心 deb，支持切换/卸载/rosdep
 # 说明：
-#   - 核心模块（ocs2 / arms / common）方式与通道每次运行选择，不保存配置
+#   - 核心模块（ocs2 / arms / common）方式每次运行选择，不保存配置
 #   - cvte_ros2_control 与 robot-descriptions-cvte 没有 deb 发布，始终作为源码子模块
-#   - 通道 conf 使用 deb_versions.conf 固定 tag（直接拼接下载路径）；
+#   - 仅当有模块选择 deb 时才询问 deb 发布通道；源码子模块单独选择源码版本：
+#     当前 gitmodules 指针 / conf 固定 tag / 最新发布版 tag / 最新分支源码
+#   - deb 通道 conf 使用 deb_versions.conf 固定 tag（直接拼接下载路径）；
 #     latest / pre-release 仅通过 GitHub API 查询下载地址
-#   - 子模块更新只做快进（不切换分支），本地修改暂存并在更新后恢复
+#   - 子模块本地修改先暂存，更新成功后恢复
 #   - 本分支不包含主从拖动遥操作相关子模块
 
 set -u
@@ -175,13 +177,24 @@ flow_init() {
     print_warn "arms 选 deb 而 common 选 source：arms deb 通常依赖 common 包，安装可能失败。"
   fi
 
-  prompt_channel
-  if [ "$USE_DEB_ARMS" -eq 1 ]; then
-    prompt_arms_variant
+  local any_deb=0
+  [ "$USE_DEB_OCS2" -eq 1 ] || [ "$USE_DEB_ARMS" -eq 1 ] || [ "$USE_DEB_COMMON" -eq 1 ] && any_deb=1
+  if [ "${any_deb}" -eq 1 ]; then
+    prompt_channel
+    if [ "$USE_DEB_ARMS" -eq 1 ]; then
+      prompt_arms_variant
+    fi
   fi
+  # 源码子模块（含始终源码的 CVTE 描述/驱动）选择源码版本
+  prompt_source_version
+  prompt_source_branch_switch
 
   echo ""
-  print_info "模块方式: ocs2=$(mode_label "$USE_DEB_OCS2"), arms=$(mode_label "$USE_DEB_ARMS"), common=$(mode_label "$USE_DEB_COMMON"), variant=${ARMS_VARIANT}, channel=${DEB_CHANNEL}"
+  local summary="模块方式: ocs2=$(mode_label "$USE_DEB_OCS2"), arms=$(mode_label "$USE_DEB_ARMS"), common=$(mode_label "$USE_DEB_COMMON"), source_version=$(source_version_label "$SOURCE_VERSION_MODE")"
+  if [ "${any_deb}" -eq 1 ]; then
+    summary+="${summary:+, }variant=${ARMS_VARIANT}, channel=${DEB_CHANNEL}"
+  fi
+  print_info "${summary}"
   echo ""
 
   cleanup_deb_module_sources
@@ -237,6 +250,18 @@ flow_switch() {
   fi
   if [[ " ${KEEP_MODULES[*]} " != *" arms "* ]] && [ "$USE_DEB_ARMS" -eq 1 ]; then
     prompt_arms_variant
+  fi
+
+  # 有目标为 source 的模块时选择源码版本（仅变更模块会实际使用）
+  local any_source=0
+  for m in ocs2 arms common; do
+    if [[ " ${KEEP_MODULES[*]} " != *" ${m} "* ]] && [ "$(get_use_deb_for_module "${m}")" -eq 0 ]; then
+      any_source=1
+    fi
+  done
+  if [ "${any_source}" -eq 1 ]; then
+    prompt_source_version
+    prompt_source_branch_switch
   fi
 
   # 依赖提示：arms deb 依赖 ocs2/common deb；切换 ocs2/common 到 source 时 apt 可能连带卸载 arms deb
@@ -362,7 +387,10 @@ flow_submodule_only() {
   echo "  - src/cvte_ros2_control（始终源码）"
   echo "  - src/robot-descriptions-cvte（始终源码）"
 
-  if ! confirm_yn "确认开始拉取子模块？"; then
+  prompt_source_version
+  prompt_source_branch_switch
+
+  if ! confirm_yn "确认开始拉取/更新子模块？"; then
     echo "已取消"
     return 0
   fi
@@ -380,8 +408,8 @@ cd "${REPO_DIR}" || exit 1
 
 if [ ! -d ".git" ]; then
   print_error "当前目录不是 git 仓库！"
-  print_info "请先克隆 cvte-deploy-ws 分支："
-  print_info "  git clone -b cvte-deploy-ws git@github.com:fiveages-sim/open-deploy-ws.git cvte-deploy-ws"
+  print_info "请先克隆 cvte-d3 分支："
+  print_info "  git clone -b cvte-d3 https://github.com/fiveages-sim/open-deploy-ws.git cvte-deploy-ws"
   exit 1
 fi
 
@@ -393,7 +421,7 @@ c="$(menu_select "请选择操作" 1 \
   "切换安装方式（逐模块 source/deb/keep）" \
   "仅安装/更新核心 deb" \
   "卸载核心 deb" \
-  "仅拉取子模块" \
+  "仅拉取/更新子模块" \
   "仅运行 rosdep")"
 
 case "${c}" in

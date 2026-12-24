@@ -1,10 +1,19 @@
 #!/usr/bin/env bash
-# 子模块操作（依赖 lib_common.sh）
+# 子模块操作（依赖 lib_common.sh；latest-tag/conf-tag 还需 lib_github.sh / lib_deb.sh）
 # 全局：REPO_DIR（必填）、USE_DEB_OCS2 / USE_DEB_ARMS / USE_DEB_COMMON（0/1）、ARMS_VARIANT（full/standard）
+# 源码版本模式（SOURCE_VERSION_MODE）：
+#   pointer       当前子模块指针（superproject 记录的 gitlink）
+#   conf-tag      deb_versions.conf 中固定的 tag
+#   latest-tag    GitHub Latest 发布版 tag
+#   latest-branch .gitmodules 指定分支的最新提交
+#   SOURCE_SWITCH_BRANCH=1 时，latest-branch 模式检出为本地分支；默认 0（detached HEAD）
 # 安全约束：
-#   1) 子模块更新只做快进（--ff-only），绝不切换分支；
+#   1) 固定版本（pointer / conf-tag / latest-tag）始终以 detached HEAD 精确检出，不移动本地分支；
 #   2) 本地修改先 git stash 暂存、更新成功后恢复，绝不 reset --hard；
 #   3) 顶层保护：若进入的 git 仓库就是工作空间自身，直接跳过。
+
+SOURCE_VERSION_MODE="${SOURCE_VERSION_MODE:-pointer}"
+SOURCE_SWITCH_BRANCH="${SOURCE_SWITCH_BRANCH:-0}"
 
 # 列出 .gitmodules 中所有子模块路径
 all_submodule_paths() {
@@ -23,7 +32,19 @@ path_is_git_checkout() {
   (cd "${REPO_DIR}/${path}" && git rev-parse --git-dir >/dev/null 2>&1)
 }
 
-# 顶层子模块：已选 deb 的核心模块跳过；CVTE 描述与驱动子模块始终作为源码拉取
+# 读取 .gitmodules 中某个 path 的配置项（url / branch）
+# $1 = 子模块路径  $2 = 配置键（url|branch）
+submodule_config_value() {
+  local path="$1" key="$2" f="${REPO_DIR}/.gitmodules"
+  local section
+  [ -f "${f}" ] || return 1
+  section="$(git config -f "${f}" --get-regexp '^submodule\..*\.path$' 2>/dev/null \
+    | awk -v p="${path}" '$2 == p { sub(/^submodule\./, "", $1); sub(/\.path$/, "", $1); print $1; exit }')"
+  [ -n "${section}" ] || return 1
+  git config -f "${f}" --get "submodule.${section}.${key}" 2>/dev/null
+}
+
+# 顶层子模块：已选 deb 的核心模块跳过；CVTE 描述与驱动始终作为源码拉取
 should_skip_top_submodule() {
   local path="$1"
   case "${path}" in
@@ -43,8 +64,305 @@ should_skip_nested_submodule() {
   return 1
 }
 
-# 将指定子模块更新到当前分支的最新提交（仅快进，不切换分支；本地修改 stash 恢复）
-# $1 = 子模块路径（相对 REPO_DIR）
+source_version_label() {
+  case "${1:-${SOURCE_VERSION_MODE}}" in
+    pointer) echo "当前 gitmodules 指定的指针" ;;
+    conf-tag) echo "conf 文件固定的 tag" ;;
+    latest-tag) echo "最新发布版 tag" ;;
+    latest-branch) echo "最新分支源码" ;;
+    *) echo "${1:-${SOURCE_VERSION_MODE}}" ;;
+  esac
+}
+
+set_source_version_mode() {
+  case "${1:-}" in
+    pointer|gitlink|current|1) SOURCE_VERSION_MODE="pointer" ;;
+    conf-tag|conf|2) SOURCE_VERSION_MODE="conf-tag" ;;
+    latest-tag|latest|release|3) SOURCE_VERSION_MODE="latest-tag" ;;
+    latest-branch|branch|main|4) SOURCE_VERSION_MODE="latest-branch" ;;
+    *)
+      print_error "未知源码版本模式: ${1}（可用: pointer, conf-tag, latest-tag, latest-branch）"
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+# 交互：选择源码子模块版本（默认 1=当前 gitmodules 指定指针）
+prompt_source_version() {
+  local c
+  c="$(menu_select "请选择源码子模块版本" 1 \
+    "当前 gitmodules 指定的指针（子模块记录的提交）" \
+    "conf 文件固定的 tag（deb_versions.conf）" \
+    "最新发布版 tag（GitHub Latest）" \
+    "最新分支源码（.gitmodules 指定分支最新）")"
+  case "${c}" in
+    2) SOURCE_VERSION_MODE="conf-tag" ;;
+    3) SOURCE_VERSION_MODE="latest-tag" ;;
+    4) SOURCE_VERSION_MODE="latest-branch" ;;
+    *) SOURCE_VERSION_MODE="pointer" ;;
+  esac
+  print_info "源码子模块版本: $(source_version_label "${SOURCE_VERSION_MODE}")"
+}
+
+# 交互：latest-branch 模式是否检出为分支（默认不切换，保持 detached HEAD）
+prompt_source_branch_switch() {
+  [ "${SOURCE_VERSION_MODE}" = "latest-branch" ] || return 0
+  if confirm_yn "是否切换到 .gitmodules 指定分支（如 main/ros2；默认不切换，保持 detached HEAD）？"; then
+    SOURCE_SWITCH_BRANCH=1
+    print_info "子模块将检出并停留在对应分支"
+  else
+    SOURCE_SWITCH_BRANCH=0
+    print_info "子模块保持 detached HEAD（最新分支提交）"
+  fi
+}
+
+# 规范化 GitHub 仓库地址为 owner/repo
+repo_url_to_slug() {
+  local url="$1"
+  url="${url%.git}"
+  case "${url}" in
+    git@github.com:*) echo "${url#git@github.com:}" ;;
+    https://github.com/*) echo "${url#https://github.com/}" ;;
+    http://github.com/*) echo "${url#http://github.com/}" ;;
+    *) echo "" ;;
+  esac
+}
+
+submodule_repo_slug() {
+  local path="$1" url
+  url="$(submodule_config_value "${path}" url 2>/dev/null || true)"
+  [ -n "${url}" ] || return 1
+  repo_url_to_slug "${url}"
+}
+
+# 从 deb_versions.conf 查找仓库对应的固定 tag；无条目返回非 0
+submodule_conf_tag() {
+  local path="$1" slug conf_file line prefix tag repo repo_norm
+  slug="$(submodule_repo_slug "${path}")" || return 1
+  [ -n "${slug}" ] || return 1
+  conf_file="${DEB_CONF:-${REPO_DIR}/deb_versions.conf}"
+  [ -f "${conf_file}" ] || return 1
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line="${line%%#*}"
+    line="$(trim "${line}")"
+    [ -z "${line}" ] && continue
+    IFS='|' read -r prefix tag repo <<< "${line}"
+    tag="$(trim "${tag}")"
+    repo="$(trim "${repo}")"
+    repo_norm="${repo%.git}"
+    if [ "${repo_norm}" = "${slug}" ]; then
+      [ -z "${tag}" ] && tag="latest"
+      printf '%s\n' "${tag}"
+      return 0
+    fi
+  done < "${conf_file}"
+  return 1
+}
+
+# 解析 conf 中可能出现的 latest / pre-release 浮动 tag
+resolve_submodule_conf_tag() {
+  local repo_slug="$1" tag="$2" label="${3:-${repo_slug}}"
+  case "${tag}" in
+    pre-release|prerelease|pre)
+      command -v fetch_prerelease_tag >/dev/null 2>&1 || { print_error "缺少 fetch_prerelease_tag（需先 source lib_github.sh）"; return 1; }
+      fetch_prerelease_tag "${repo_slug}" || {
+        print_error "无法解析 ${label} 的 pre-release"
+        return 1
+      }
+      ;;
+    latest|"*")
+      command -v fetch_latest_release_tag >/dev/null 2>&1 || { print_error "缺少 fetch_latest_release_tag（需先 source lib_github.sh）"; return 1; }
+      fetch_latest_release_tag "${repo_slug}" || {
+        print_error "无法解析 ${label} 的最新 release tag"
+        return 1
+      }
+      ;;
+    *) printf '%s\n' "${tag}" ;;
+  esac
+}
+
+# 读取 superproject 记录的顶层子模块指针
+submodule_pointer_sha() {
+  local path="$1"
+  git -C "${REPO_DIR}" ls-tree HEAD -- "${path}" 2>/dev/null | awk '{print $3}'
+}
+
+# 将顶层子模块切换到指定源码版本（保留本地修改）
+# $1 = 子模块路径（相对 REPO_DIR）  $2 = 版本模式（默认 SOURCE_VERSION_MODE）
+switch_submodule_version() {
+  local path="$1" mode="${2:-${SOURCE_VERSION_MODE:-pointer}}"
+  local dest="${REPO_DIR}/${path}"
+  local pointer_sha="" repo_slug="" tag="" branch="" target_ref="" desc=""
+  local stashed=0 stash_before stash_after
+
+  [ -d "${dest}" ] || { print_warn "子模块路径不存在: ${path}"; return 0; }
+
+  # 顶层保护：绝不操作工作空间自身所在仓库
+  if [ -e "${dest}/.git" ] && [ "$(git -C "${dest}" rev-parse --show-toplevel 2>/dev/null || true)" = "${REPO_DIR}" ]; then
+    print_warn "跳过 ${path}：它指向顶层工作空间仓库"
+    return 0
+  fi
+  if ! path_is_git_checkout "${path}"; then
+    print_warn "${path} 不是有效的 git 子模块，跳过"
+    return 0
+  fi
+
+  pointer_sha="$(submodule_pointer_sha "${path}")"
+
+  case "${mode}" in
+    pointer)
+      [ -n "${pointer_sha}" ] || { print_error "无法读取 ${path} 的子模块指针"; return 1; }
+      target_ref="${pointer_sha}"
+      desc="指针 ${pointer_sha:0:7}"
+      ;;
+    conf-tag)
+      tag="$(submodule_conf_tag "${path}" 2>/dev/null || true)"
+      if [ -z "${tag}" ]; then
+        if [ -n "${pointer_sha}" ]; then
+          print_warn "${path}: deb_versions.conf 无对应 tag，保持当前指针 ${pointer_sha:0:7}"
+          tag=""
+          target_ref="${pointer_sha}"
+          desc="指针 ${pointer_sha:0:7}（无 conf tag）"
+        else
+          print_error "${path}: deb_versions.conf 无对应 tag，且无可用指针"; return 1
+        fi
+      else
+        repo_slug="$(submodule_repo_slug "${path}" 2>/dev/null || true)"
+        tag="$(resolve_submodule_conf_tag "${repo_slug}" "${tag}" "${path}")" || return 1
+        target_ref="refs/tags/${tag}"
+        desc="conf tag ${tag}"
+      fi
+      ;;
+    latest-tag)
+      repo_slug="$(submodule_repo_slug "${path}" 2>/dev/null || true)"
+      tag=""
+      if [ -n "${repo_slug}" ] && command -v fetch_latest_release_tag >/dev/null 2>&1; then
+        tag="$(fetch_latest_release_tag "${repo_slug}" 2>/dev/null || true)"
+      fi
+      if [ -z "${tag}" ]; then
+        if [ -n "${pointer_sha}" ]; then
+          print_warn "${path}: 未获取到最新发布版 tag，回退到当前指针 ${pointer_sha:0:7}"
+          target_ref="${pointer_sha}"
+          desc="指针 ${pointer_sha:0:7}（无 release tag）"
+        else
+          print_error "${path}: 未获取到最新发布版 tag"; return 1
+        fi
+      else
+        target_ref="refs/tags/${tag}"
+        desc="最新发布 tag ${tag}"
+      fi
+      ;;
+    latest-branch)
+      branch="$(submodule_config_value "${path}" branch 2>/dev/null || true)"
+      [ -n "${branch}" ] || branch="main"
+      target_ref="refs/remotes/origin/${branch}"
+      desc="分支 ${branch} 最新"
+      ;;
+    *)
+      print_error "未知源码版本模式: ${mode}"; return 1
+      ;;
+  esac
+
+  print_info "处理子模块: ${path}（${desc}）"
+  if ! (
+    cd "${dest}" || exit 1
+
+    # 先刷新索引缓存，避免复制/解压导致 mtime/ctime 变化被误判为本地修改
+    git update-index -q --refresh >/dev/null 2>&1 || true
+
+    # 获取目标版本（网络失败时尽量复用本地已有 ref）
+    case "${mode}" in
+      latest-branch)
+        if ! timeout 30 git fetch origin "refs/heads/${branch}:refs/remotes/origin/${branch}" >/dev/null 2>&1; then
+          if git show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
+            print_warn "  ${path}: 拉取 origin/${branch} 失败，使用本地已有 origin/${branch}"
+          else
+            print_error "  ${path}: 拉取分支 ${branch} 失败"
+            exit 1
+          fi
+        fi
+        ;;
+      conf-tag|latest-tag)
+        if [ -n "${tag}" ]; then
+          if ! git rev-parse --verify --quiet "refs/tags/${tag}^{commit}" >/dev/null 2>&1; then
+            if ! timeout 30 git fetch origin "refs/tags/${tag}:refs/tags/${tag}" >/dev/null 2>&1; then
+              print_error "  ${path}: 拉取 tag ${tag} 失败"
+              exit 1
+            fi
+          fi
+        fi
+        ;;
+      pointer)
+        if ! git cat-file -e "${pointer_sha}^{commit}" 2>/dev/null; then
+          timeout 30 git fetch origin >/dev/null 2>&1 || true
+        fi
+        if ! git cat-file -e "${pointer_sha}^{commit}" 2>/dev/null; then
+          print_error "  ${path}: 缺少指针提交 ${pointer_sha}"
+          exit 1
+        fi
+        ;;
+    esac
+
+    # 暂存本地修改（更新后恢复），绝不删除
+    if ! git diff-index --quiet HEAD -- 2>/dev/null; then
+      stash_before="$(git rev-parse --verify --quiet refs/stash || true)"
+      print_warn "  ${path}: 检测到本地修改，先暂存（更新后恢复）..."
+      if ! git stash push -m "Auto-stash before submodule update" >/dev/null 2>&1; then
+        print_warn "  ${path}: 暂存失败，跳过更新以保留本地修改"
+        exit 0
+      fi
+      stash_after="$(git rev-parse --verify --quiet refs/stash || true)"
+      if [ -n "${stash_after}" ] && [ "${stash_after}" != "${stash_before}" ]; then
+        stashed=1
+      fi
+    fi
+
+    # 切换到目标版本
+    case "${mode}" in
+      latest-branch)
+        if [ "${SOURCE_SWITCH_BRANCH:-0}" -eq 1 ]; then
+          if git show-ref --verify --quiet "refs/heads/${branch}"; then
+            git checkout -q "${branch}" || exit 1
+            if ! git merge --ff-only "refs/remotes/origin/${branch}" >/dev/null 2>&1; then
+              print_warn "  ${path}: 本地分支 ${branch} 无法快进（有本地提交或冲突），保留当前状态"
+            fi
+          else
+            git checkout -q -B "${branch}" "refs/remotes/origin/${branch}" || exit 1
+          fi
+        else
+          git checkout -q --detach "refs/remotes/origin/${branch}" || exit 1
+        fi
+        ;;
+      conf-tag|latest-tag)
+        if [ -n "${tag}" ]; then
+          git checkout -q --detach "refs/tags/${tag}" || exit 1
+        else
+          git checkout -q --detach "${pointer_sha}" || exit 1
+        fi
+        ;;
+      pointer)
+        git checkout -q --detach "${pointer_sha}" || exit 1
+        ;;
+    esac
+
+    # 恢复暂存的本地修改
+    if [ "${stashed}" -eq 1 ]; then
+      print_info "  ${path}: 恢复暂存的本地修改..."
+      git stash pop >/dev/null 2>&1 \
+        || print_warn "  ${path}: 暂存恢复失败（可手动执行: git -C \"${dest}\" stash pop）"
+    fi
+  ); then
+    print_error "子模块更新失败: ${path}"
+    return 1
+  fi
+
+  print_info "✓ ${path} -> $(git -C "${dest}" rev-parse --short HEAD) (${desc})"
+  return 0
+}
+
+# 将子模块更新到当前分支最新（仅快进，不切换分支；本地修改 stash 恢复）
+# 用于嵌套子模块（保留原有行为）
 update_submodule_to_latest() {
   local path="$1"
   local stashed=0 stash_before stash_after
@@ -88,7 +406,7 @@ update_submodule_to_latest() {
     fi
 
     print_info "  获取远程更新..."
-    git fetch origin 2>/dev/null || print_warn "  获取远程更新失败，继续..."
+    timeout 30 git fetch origin 2>/dev/null || print_warn "  获取远程更新失败，继续..."
 
     current_branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "HEAD")"
     if [ "${current_branch}" = "HEAD" ]; then
@@ -114,40 +432,33 @@ update_submodule_to_latest() {
   print_info "✓ ${path} 已更新到当前分支最新（不改动分支）"
 }
 
-# 递归初始化并更新子模块（含嵌套内容，跳过 arms hardwares/*）
-# $1 = 父路径（顶层为 ""）；$2 = 子路径（相对父路径）
-init_submodule_recursive() {
-  local parent="$1" nested="$2"
-  local path rel_branch sub
+# 初始化/更新某个顶层子模块下的嵌套子模块（跳过 arms hardwares/*）
+# $1 = 父路径（相对 REPO_DIR）
+init_nested_submodules() {
+  local parent_rel="$1"
+  local parent_abs="${REPO_DIR}/${parent_rel}"
+  local sub nested_rel
 
-  if [ -n "${parent}" ]; then
-    path="${parent}/${nested}"
-  else
-    path="${nested}"
-  fi
+  [ -e "${parent_abs}/.git" ] && [ -f "${parent_abs}/.gitmodules" ] || return 0
 
-  # 初始化当前子模块的嵌套子模块
-  if [ -e "${REPO_DIR}/${path}/.git" ] && [ -f "${REPO_DIR}/${path}/.gitmodules" ]; then
-    while IFS= read -r sub; do
-      if should_skip_nested_submodule "${path}" "${sub}"; then
-        print_info "跳过嵌套子模块（arms 源码模式）: ${path}/${sub}"
-        continue
-      fi
-      git -C "${REPO_DIR}/${path}" submodule update --init -- "${sub}" 2>/dev/null \
-        || print_warn "初始化嵌套子模块失败: ${path}/${sub}"
-    done < <(git -C "${REPO_DIR}/${path}" config --file "${REPO_DIR}/${path}/.gitmodules" --get-regexp path 2>/dev/null | awk '{print $2}')
-  fi
+  while IFS= read -r sub; do
+    [ -n "${sub}" ] || continue
+    if should_skip_nested_submodule "${parent_rel}" "${sub}"; then
+      print_info "跳过嵌套子模块（arms 源码模式）: ${parent_rel}/${sub}"
+      continue
+    fi
+    nested_rel="${parent_rel}/${sub}"
+    git -C "${parent_abs}" submodule sync -- "${sub}" >/dev/null 2>&1 || true
+    git -C "${parent_abs}" submodule update --init -- "${sub}" 2>/dev/null \
+      || print_warn "初始化嵌套子模块失败: ${nested_rel}"
 
-  # 更新当前子模块到当前分支最新
-  update_submodule_to_latest "${path}"
+    # 固定版本模式：嵌套子模块保持父仓库记录的指针
+    if [ "${SOURCE_VERSION_MODE}" = "latest-branch" ]; then
+      update_submodule_to_latest "${nested_rel}"
+    fi
 
-  # 递归处理嵌套子模块
-  if [ -f "${REPO_DIR}/${path}/.gitmodules" ]; then
-    while IFS= read -r sub; do
-      should_skip_nested_submodule "${path}" "${sub}" && continue
-      init_submodule_recursive "${path}" "${sub}"
-    done < <(git -C "${REPO_DIR}/${path}" config --file "${REPO_DIR}/${path}/.gitmodules" --get-regexp path 2>/dev/null | awk '{print $2}')
-  fi
+    init_nested_submodules "${nested_rel}"
+  done < <(git -C "${parent_abs}" config --file "${parent_abs}/.gitmodules" --get-regexp path 2>/dev/null | awk '{print $2}')
 }
 
 # 清空子模块目录内容但保留目录本身（用于源码 → deb 切换）
@@ -196,6 +507,7 @@ init_workspace_submodules() {
 
   print_info "初始化顶层子模块（跳过已选 deb 的核心仓库）..."
   while IFS= read -r path; do
+    [ -n "${path}" ] || continue
     should_skip_top_submodule "${path}" && continue
     init_paths+=("${path}")
   done < <(all_submodule_paths)
@@ -206,9 +518,10 @@ init_workspace_submodules() {
     print_info "无需要初始化的源码子模块"
   fi
 
-  print_info "将源码子模块更新到当前分支的最新提交（含嵌套子模块，不切换分支）..."
+  print_info "将源码子模块切换到所选版本（$(source_version_label "${SOURCE_VERSION_MODE}")）..."
   for path in "${init_paths[@]}"; do
-    init_submodule_recursive "" "${path}"
+    switch_submodule_version "${path}" "${SOURCE_VERSION_MODE}" || return 1
+    init_nested_submodules "${path}"
   done
 
   print_info ""
@@ -216,16 +529,16 @@ init_workspace_submodules() {
   git -C "${REPO_DIR}" submodule status
 }
 
-# 初始化并更新单个顶层子模块（含嵌套子模块，不切换分支）
-# 用于切换安装方式时只动变更模块，不影响其他子模块
+# 初始化并更新单个顶层子模块（含嵌套子模块）
 # $1 = 顶层子模块路径（相对 REPO_DIR）
 init_module_submodules() {
   local path="$1"
-  print_info "拉取/更新子模块: ${path}"
+  print_info "拉取/更新子模块: ${path}（$(source_version_label "${SOURCE_VERSION_MODE}")）"
   git -C "${REPO_DIR}" submodule sync
   git -C "${REPO_DIR}" submodule update --init -- "${path}" \
     || print_warn "初始化 ${path} 失败"
-  init_submodule_recursive "" "${path}"
+  switch_submodule_version "${path}" "${SOURCE_VERSION_MODE}" || return 1
+  init_nested_submodules "${path}"
 }
 
 # 仅对源码子模块路径运行 rosdep
@@ -242,8 +555,9 @@ run_rosdep_install() {
   fi
 
   while IFS= read -r path; do
+    [ -n "${path}" ] || continue
     should_skip_top_submodule "${path}" && continue
-    rosdep_paths+=("${path}")
+    path_has_content "${path}" && rosdep_paths+=("${path}")
   done < <(all_submodule_paths)
 
   if [ "${#rosdep_paths[@]}" -eq 0 ]; then

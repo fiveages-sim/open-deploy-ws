@@ -43,24 +43,29 @@ declare -A CONTROL_MODES=(
 ARMS_DEB_FULL="ros-jazzy-arms-ros2-control-full"
 ARMS_DEB_STD="ros-jazzy-arms-ros2-control"
 
-# 编译目标源码目录：仿真 / 真机共用（目录不存在或无 package.xml 自动跳过）
-BUILD_SRC_DIRS_BASE=(arms_ros2_control ocs2_ros2 robot-descriptions-common robot-descriptions-cvte)
-# 真机额外需要的硬件驱动源码目录（CVTE 硬件驱动始终源码编译）
-BUILD_SRC_DIRS_REAL=(cvte_ros2_control)
+# 编译入口包：只指定实际需要的根包，由 colcon --packages-up-to 自动补齐
+# 工作空间内的依赖闭包（源码核心包会被自动带入；ocs2 示例/raisim 等无关包不会编译）
+BUILD_ROOT_PKGS_BASE=(carm_d3_description carm_a3_description)
+# 真机额外需要的硬件驱动入口包（CVTE 硬件驱动始终源码编译）
+BUILD_ROOT_PKGS_REAL=(cvte_ros2_control)
 
 # 源码目录是否真的含包（deb 模式下子模块目录被清空，只剩空目录）
 src_dir_has_pkgs() {
   [ -n "$(collect_pkgs "$1" "${WS_DIR}")" ]
 }
 
-# 收集待编译包名（去重）：$1 = sim | real
+# 收集待编译入口包名（去重）：$1 = sim | real
 collect_build_pkgs() {
-  local target="$1" d
-  local -a dirs=("${BUILD_SRC_DIRS_BASE[@]}")
-  [ "${target}" = "real" ] && dirs+=("${BUILD_SRC_DIRS_REAL[@]}")
-  for d in "${dirs[@]}"; do
-    collect_pkgs "${d}" "${WS_DIR}"
-  done | sort -u
+  local target="$1" p
+  local -a roots=("${BUILD_ROOT_PKGS_BASE[@]}")
+  [ "${target}" = "real" ] && roots+=("${BUILD_ROOT_PKGS_REAL[@]}")
+  local -A wanted=()
+  for p in "${roots[@]}"; do wanted["${p}"]=1; done
+  find "${WS_DIR}/src" -name package.xml -not -path '*/.git/*' -print0 2>/dev/null |
+    while IFS= read -r -d '' f; do
+      p="$(sed -n 's/.*<name>\([^<]*\)<\/name>.*/\1/p' "${f}" | head -1)"
+      [ -n "${p}" ] && [ -n "${wanted[${p}]:-}" ] && echo "${p}"
+    done | sort -u
 }
 
 # 核心包（arms / ocs2 / robot-descriptions-common）是否有源码
@@ -436,7 +441,7 @@ do_build() {
   else
     echo -e "${BLUE}  模式: 核心包由 deb 提供，编译 CVTE 描述/驱动包${NC}"
   fi
-  echo -e "${BLUE}  编译包 (${#pkgs[@]}): ${pkgs[*]}${NC}"
+  echo -e "${BLUE}  编译入口包 (${#pkgs[@]}): ${pkgs[*]}（含工作空间依赖闭包）${NC}"
 
   run_colcon_build --packages-up-to "${pkgs[@]}" --symlink-install
 }

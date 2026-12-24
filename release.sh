@@ -775,7 +775,7 @@ usage() {
 
 若 zip 含 .git，可更新工作区脚本（需 git remote 访问权限）:
   git pull --ff-only
-  git submodule update --init -- src/robot-descriptions-cvte src/cvte_ros2_control
+  ./init_repo.sh   # 选择 5) 仅拉取/更新子模块，按需选择源码版本
   （不含 .git 的 *_nogit.zip 需重新发 zip 或自行 clone 主仓）
 
 若缺少 deb 或需更新版本:

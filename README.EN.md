@@ -1,154 +1,207 @@
-# CARM CVTE Manipulator ROS 2 Deployment Workspace
+# CARM CVTE Robotic Arm ROS 2 Deployment Workspace
 
-This repository deploys the CARM CVTE manipulators in a ROS 2 workspace built on the OCS2 MPC control framework:
+This repository deploys the CARM CVTE robotic arm ROS 2 workspace based on the OCS2 MPC control framework:
 
-- **CARM D3**: dual-arm robot, supporting simulation and real hardware (via the `cvte_ros2_control` hardware plugin).
-- **CARM A3**: six-axis single arm, currently simulation only.
+- **CARM D3**: dual-arm robot, supports simulation and real hardware (`cvte_ros2_control` hardware plugin)
+- **CARM A3**: six-axis single-arm robot, currently simulation only
 
-This branch does not include master-slave drag teleoperation scripts or controllers.
+This branch does not include master-slave teleoperation scripts or controllers.
 
-### Prerequisites
-- ROS 2 Jazzy installed
-- **Quick deployment (release zip)**: usually no Git / SSH required
-- **Development (git clone)**: access to the related GitHub private repositories; Git 2.30+ recommended
-- Real hardware requires the PC to reach the CARM controller (default controller IP `10.42.0.101/24`)
+## Prerequisites
 
-## Three core scripts
-
-| Script | Purpose |
-|--------|---------|
-| [`init_repo.sh`](init_repo.sh) | **Initialize**: per-module source/deb selection, submodules, core deb install/switch/uninstall, rosdep |
-| [`quick_start.sh`](quick_start.sh) | **Daily build and launch**: compile CVTE description/driver packages, launch CARM D3 simulation/real hardware and CARM A3 simulation |
-| [`release.sh`](release.sh) | **Release and field debs**: download/install/uninstall core debs; maintainers package release zips (with/without `.git`) |
-
-Helpers: [scripts/install_core_debs.sh](scripts/install_core_debs.sh), [scripts/uninstall_core_debs.sh](scripts/uninstall_core_debs.sh), shared libraries [scripts/lib_common.sh](scripts/lib_common.sh) / [scripts/lib_deb.sh](scripts/lib_deb.sh) / [scripts/lib_github.sh](scripts/lib_github.sh) / [scripts/lib_submodule.sh](scripts/lib_submodule.sh); version mapping in [deb_versions.conf](deb_versions.conf).
-
-Core deb install order: `ocs2` → `robot-descriptions-common` → `arms-ros2-control-full`.
-
-> `cvte_ros2_control` and `robot-descriptions-cvte` have no deb releases and are always built from source under `src/`.
-> Release zips keep the source of these two submodules.
+- **ROS 2 Jazzy** installed
+- **Release zip deployment (recommended)**: no Git / SSH required; only access to ROS / apt repositories is needed
+- **git clone deployment / development**: access to the relevant GitHub repositories is required; Git 2.30+ recommended
+- Real hardware requires network connectivity to the CARM controller (default controller IP `10.42.0.101/24`)
+- RMW Zenoh is recommended to avoid DDS message pollution on the LAN; see "Install RMW Zenoh C++" at the end
 
 ---
 
-## A. Quick deployment (recommended for the field)
+# 1. Quick Deployment (For Users)
 
-Unzip-and-run: the release package already includes (or can download) the core debs; install them, build the CVTE source packages, and launch.
+## Option A: Release zip (recommended)
+
+Release packages are produced by maintainers and named like `cvte_deploy_ws_<time>_<arch>[_nogit].zip`. They contain the core deb cache (`.deb_cache/`) and the CVTE description/driver sources.
 
 ```bash
-# 1) Unzip the release zip, e.g. to ~/cvte-deploy-ws
+# 1) Unzip to the target directory (e.g. ~/cvte-deploy-ws)
+mkdir -p ~/cvte-deploy-ws
+unzip cvte_deploy_ws_<time>_<arch>[_nogit].zip -d ~/cvte-deploy-ws
 cd ~/cvte-deploy-ws
 
-# 2) Install core debs (requires sudo; works offline if .deb_cache/ is included)
+# 2) Install core dependency debs from .deb_cache/ (requires sudo)
 ./release.sh --install
-# If debs are missing or need an update:
+
+# If the zip has no debs or you need updated ones:
 # ./release.sh --download && ./release.sh --install
+# Or run ./release.sh for the interactive download / install / uninstall menu
 
 # 3) Build and launch
 source /opt/ros/jazzy/setup.bash
 ./quick_start.sh
-# → 1) Build → 2) Real-hardware packages (including cvte_ros2_control)
-# → 2) Launch → CARM D3 dual-arm / simulation or real hardware
 ```
 
-You can also run `./release.sh` for the interactive menu (download / install / uninstall debs).
+Notes:
 
-Optional: install RMW Zenoh (see "Install RMW Zenoh C++" below).
+- The zip already contains `src/robot-descriptions-cvte` and `src/cvte_ros2_control` sources, so **no source fetching is needed before building**.
+- Core modules (`ocs2_ros2` / `arms_ros2_control` / `robot-descriptions-common`) are provided by debs; their directories remain as empty placeholders.
+- To **update/fetch sources**:
+  - A package that includes `.git` can run `./init_repo.sh` → `5) 仅拉取/更新子模块` ("pull/update submodules only") while online, select a source version, and update the CVTE sources; branch switching is off by default.
+  - A package without `.git` (`*_nogit.zip`) does not support `init_repo.sh`; fetch a new release zip or use the "git clone deployment" option below.
+- If debs are missing or need updating, run `./release.sh` and use its menu to download/install.
+- To use RMW Zenoh: install `ros-jazzy-rmw-zenoh-cpp` and set `export RMW_IMPLEMENTATION=rmw_zenoh_cpp` in `~/.bashrc`.
 
-### A.1 Daily control: `quick_start.sh` (OCS2 MPC)
+## Option B: git clone deployment
+
+Suitable when you need to fetch/update sources or develop against this branch.
+
+```bash
+git clone -b cvte-d3 https://github.com/fiveages-sim/open-deploy-ws.git cvte-deploy-ws
+cd cvte-deploy-ws
+./init_repo.sh
+source /opt/ros/jazzy/setup.bash
+./quick_start.sh
+```
+
+`./init_repo.sh` workflow:
+
+1. For each of `ocs2_ros2` / `arms_ros2_control` / `robot-descriptions-common`, choose **source** or **deb** (default deb).
+   - If all core modules are source: no deb release channel is asked; only the source version is selected.
+   - If some modules are deb: choose the deb release channel (`conf` / `latest` / `pre-release`) and arms variant, plus the source version.
+2. Choose the **source submodule version** (applies to CVTE sources and all source core modules):
+
+| Option | Source version | Description |
+|--------|----------------|-------------|
+| 1 (default) | Current gitmodules pointer | Use the submodule commit recorded by the superproject; reproducible |
+| 2 | Fixed tag from conf file | Use each repository's fixed tag in `deb_versions.conf` (e.g. `v1.4.0` / `v1.6.0`); CVTE repos without an entry fall back to the pointer |
+| 3 | Latest release tag | Query each repository's GitHub Latest stable tag; repositories without releases fall back to the pointer |
+| 4 | Latest branch source | Fetch the latest commit of the branch configured in `.gitmodules` (mostly `main`; `ocs2_ros2` uses `ros2`); optionally check out the branch (default: stay on detached HEAD) |
+
+3. Initialize/update source submodules, run `rosdep`, and install the selected core debs.
+
+```bash
+# After initialization: build and launch
+source /opt/ros/jazzy/setup.bash
+./quick_start.sh
+```
+
+---
+
+# 2. Launch and Usage (For Users)
+
+## Recommended: `quick_start.sh`
 
 ```bash
 cd ~/cvte-deploy-ws
 ./quick_start.sh
 ```
 
-**Main menu** (when launch history exists, the first 1–2 items reproduce previous configurations):
+**Main menu** (when launch history exists, the first 1–2 items are recent configurations; Enter reuses them):
 
 | Option | Description |
 |--------|-------------|
-| `1) Last launch` / `2) Previous launch` | Reproduce the most recent/previous configuration (robot, sim/real, control mode, controller IP) |
-| `Build` | Per-scenario build: `1) Simulation packages` / `2) Real-hardware packages` (adds `cvte_ros2_control`). **Decided by whether real source exists under `src/`**: source is built (and overlays a deb if both exist); empty module dirs mean the deb provides it |
-| `Launch` | Select robot and launch (see below) |
+| Previous launch / another launch | Reuse the latest / previous launch configuration (robot, simulation/real, control mode, controller IP) |
+| `Build` | `1) Simulation packages` / `2) Real-hardware packages`. Builds the dependency closure of the entry packages for the selected scenario; skips core source packages when provided by debs and avoids building unrelated ocs2 examples/raisim packages |
+| `Launch` | Select robot model and launch (see below) |
 
-**Launch flow**:
+### Launch flow
 
-1. **Robot**:
+1. **Robot model**:
    - `1) CARM D3 dual-arm` (default)
    - `2) CARM A3 single-arm` (simulation only)
 2. **CARM D3 mode**: `1) Simulation` (default) / `2) Real hardware`
-3. **Real-hardware control mode**:
+3. **Real-hardware control mode** (real only):
    - `1) mit` (default): position + velocity + effort + kp/kd
-   - `2) pv`: position + velocity; vendor-recommended safe bring-up mode
-   - `3) pf`: hybrid position/force; does not use kp/kd
-4. **Controller IP** (real only): default `10.42.0.101`; any IP or hostname is accepted
-5. Connectivity is checked with ping before real-hardware launch; you will be prompted to continue if unreachable
+   - `2) pv`: position + velocity, vendor-recommended safe startup mode
+   - `3) pf`: position/effort hybrid, no kp/kd
+4. **Controller IP** (real only): default `10.42.0.101`, or enter another IP/hostname
+5. Connectivity is checked before real-hardware launch (ping failure prompts for confirmation)
 
-Equivalent commands (CARM D3 dual-arm real hardware, MIT):
-
-```bash
-ros2 launch ocs2_arm_controller demo.launch.py \
-  robot:=carm_d3 type:=dual hardware:=real \
-  hardware_carm_device_ip:=10.42.0.101 \
-  hardware_arm_control_mode:=mit
-```
+### Simulation launch
 
 ```bash
-# Simulation (mock_components)
-ros2 launch ocs2_arm_controller demo.launch.py \
-  robot:=carm_d3 type:=dual hardware:=mock_components
-
-# Safe bring-up mode (PV)
-ros2 launch ocs2_arm_controller demo.launch.py \
-  robot:=carm_d3 type:=dual hardware:=real \
-  hardware_carm_device_ip:=10.42.0.101 \
-  hardware_arm_control_mode:=pv
-
-# CARM A3 single-arm simulation
-ros2 launch ocs2_arm_controller demo.launch.py robot:=carm_a3 hardware:=mock_components
+./quick_start.sh
+# → 2) Launch → 1) CARM D3 dual-arm → 1) Simulation
+# Or → 2) Launch → 2) CARM A3 single-arm (simulation only)
 ```
 
-Control the FSM after launch:
+After startup, switch FSM state from outside, e.g. enter OCS2 pose tracking:
 
 ```bash
 ros2 topic pub -1 /fsm_command std_msgs/msg/Int32 "{data: 3}"   # 1=HOME 2=HOLD 3=OCS2 4=MOVEJ
 ```
 
-### A.2 Real-hardware parameters and safety
+### Real-hardware launch and safety notes
 
-Common `hardware_` arguments (see the [cvte_ros2_control README](src/cvte_ros2_control/README.md)):
+Check controller connectivity first:
 
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `hardware_carm_device_ip` | `10.42.0.101` | Controller IP or hostname |
-| `hardware_arm_control_mode` | `mit` | `mit` / `pv` / `pf`; fixed at launch time |
-| `hardware_carm_joint_kp` | `100,100,50,50,20,20,20` | MIT position gains; 1 / 7 / 14 values supported |
-| `hardware_carm_joint_kd` | `10,10,5,5,2,2,2` | MIT damping; 1 / 7 / 14 values supported |
-| `hardware_use_self_gripper` | `true` | Drive the built-in grippers |
-| `hardware_carm_deactivate_behavior` | `disable` | Behavior on normal deactivation (`disable` powers off servos; support the arm first) |
+```bash
+ping -c 1 10.42.0.101
+```
 
-- **Use PV mode for the first real-hardware connection.** Verify the connection, that the arm holds position, and that `/joint_states` updates before switching to MIT.
-- **Lower kp/kd for the first MIT attempt**, verify directions and motion, then restore defaults.
-- Default control network: controller `10.42.0.101/24`; a PC static IP such as `10.42.0.11` (gateway `10.42.0.1`) works.
-- Support the arm and keep the E-stop within reach before stopping; the default deactivation behavior disables the servos.
-- MIT gains can be changed at runtime:
+- **Use PV mode for the first real connection**: verify connectivity, that the arm stays still, and that `/joint_states` updates normally before switching to MIT.
+- **Reduce kp/kd for initial MIT debugging**, verify directions/motion, then restore defaults.
+- Default network: controller `10.42.0.101/24`; set the PC to the same subnet (e.g. `10.42.0.11`, gateway `10.42.0.1`).
+- Support the arm before stopping and verify the emergency stop works; the default deactivate behavior `disable` disables servos.
+- MIT gains can be tuned at runtime, e.g.:
 
 ```bash
 ros2 param get /carm_d3_system left_joint_kp
 ros2 param set /carm_d3_system left_joint_kp "[30.0,30.0,15.0,15.0,10.0,10.0,10.0]"
 ```
 
+Common `hardware_` launch arguments (see [cvte_ros2_control README](src/cvte_ros2_control/README.md)):
+
+| Argument | Default | Purpose |
+|----------|---------|---------|
+| `hardware_carm_device_ip` | `10.42.0.101` | Controller IP or hostname |
+| `hardware_arm_control_mode` | `mit` | Control mode: `mit` / `pv` / `pf`; set at launch, cannot switch at runtime |
+| `hardware_carm_joint_kp` | `100,100,50,50,20,20,20` | MIT position gains, 1 / 7 / 14 values |
+| `hardware_carm_joint_kd` | `10,10,5,5,2,2,2` | MIT damping, 1 / 7 / 14 values |
+| `hardware_use_self_gripper` | `true` | Whether to drive the built-in gripper |
+| `hardware_carm_deactivate_behavior` | `disable` | Behavior on normal deactivate (`disable` disables servos; support the arm) |
+
 ---
 
-## B. Development (git clone)
+# 3. Development Guide (For Developers)
 
-### 1. Clone
+## 1. Repository structure
 
-```bash
-cd ~
-git clone -b cvte-deploy-ws https://github.com/fiveages-sim/open-deploy-ws.git cvte-deploy-ws
-cd ~/cvte-deploy-ws
+```
+cvte-deploy-ws/
+├── init_repo.sh                  # Initialize / switch source<->deb / update submodules
+├── quick_start.sh                # Daily build and launch
+├── release.sh                    # Field deb install / maintainer release packaging
+├── deb_versions.conf             # Core deb versions and repository mapping (conf channel fixed tags)
+├── scripts/
+│   ├── install_core_debs.sh      # Download/install core debs
+│   ├── uninstall_core_debs.sh    # Uninstall core debs
+│   ├── lib_common.sh             # Common helpers
+│   ├── lib_github.sh             # GitHub API / downloads
+│   ├── lib_deb.sh                # Deb config / download / install
+│   └── lib_submodule.sh          # Submodule version modes and safe updates
+└── src/
+    ├── robot-descriptions-cvte   # CVTE descriptions (carm_d3_description / carm_a3_description), always source
+    ├── cvte_ros2_control         # CARM D3 hardware plugin, always source
+    ├── arms_ros2_control         # Controllers / commands / hardware interfaces (may be empty in deb mode)
+    ├── ocs2_ros2                 # OCS2 MPC framework (may be empty in deb mode)
+    └── robot-descriptions-common # Common robot components (may be empty in deb mode)
 ```
 
-### 2. Initialize (`init_repo.sh`)
+Core deb install order: `ocs2` → `robot-descriptions-common` → `arms-ros2-control-full`.
+
+> `cvte_ros2_control` and `robot-descriptions-cvte` have no deb releases and are always built from source under `src/`;
+> release zips keep the sources of these two submodules.
+
+### Submodules
+
+- **arms_ros2_control** - Generic ROS2 arm control (includes `ocs2_arm_controller`, `arms_teleop`, etc.); deb available as `arms-ros2-control-full`
+- **ocs2_ros2** - ROS2 version of OCS2 (MPC framework); branch in `.gitmodules` is `ros2`
+- **robot-descriptions-common** - Common robot components (launch files, shared descriptions, etc.)
+- **robot-descriptions-cvte** - CARM CVTE description repository (`carm_d3_description` / `carm_a3_description`), always source
+- **cvte_ros2_control** - CARM D3 hardware interface plugin (`cvte_ros2_control/CarmHardwareInterface`), always source
+
+## 2. `init_repo.sh` menu and submodule management
 
 ```bash
 ./init_repo.sh
@@ -156,109 +209,139 @@ cd ~/cvte-deploy-ws
 
 | Option | Description |
 |--------|-------------|
-| 1) Initialize | Per-module source/deb; **ocs2/arms/common default to deb** or choose source; pulls CVTE source submodules, installs debs, runs rosdep |
-| 2) Switch | Core module source ↔ deb (clears conflicting dirs or uninstalls debs); CVTE submodules are untouched |
-| 3) Deb only | Install/update core debs without pulling git submodules |
-| 4) Uninstall debs | Detect installed ocs2 / common / arms(-full) and select packages to remove |
-| 5) Submodules only | Skip core submodules whose deb is installed; pull CVTE source submodules etc. |
-| 6) rosdep | Run rosdep only for source submodule paths |
+| 1) Initialize | Choose source/deb per module; choose deb channel and source version as needed; fetch CVTE source submodules, run rosdep, install selected core debs |
+| 2) Switch | Core module source ↔ deb (cleans conflicting directories or uninstalls debs); CVTE submodules unaffected; choose source version when target is source |
+| 3) Install/update core debs only | Download/install core debs only; does not touch Git submodules |
+| 4) Uninstall core debs | Detect and show installed ocs2 / common / arms(-full), then choose which to uninstall |
+| 5) Pull/update submodules only | Skip core modules provided by installed debs; fetch/update source submodules only; choose source version, and in "latest branch source" mode optionally switch to the `.gitmodules` branch (default: no switch) |
+| 6) Run rosdep only | Run rosdep only for source submodule paths |
 
-Initialization also prompts for a **deb channel**: `1) conf` (default) / `2) latest` / `3) pre-release` (see [deb_versions.conf](deb_versions.conf)).
+### Deb release channel and arms variant
 
-**arms deb variants (full / standard)**:
-- For `latest` / `pre-release`, arms=deb prompts for `ros-jazzy-arms-ros2-control-full` (default) or `ros-jazzy-arms-ros2-control` (standard).
-- For `conf`, the arms row in `deb_versions.conf` determines the variant and asks whether to switch for this run only.
+The deb release channel is asked only when a deb module is selected during initialization/switching:
 
-**Modules**:
+- `conf` (default): download by the fixed tag in `deb_versions.conf` (constructs releases/download URLs directly, no GitHub API call)
+- `latest`: GitHub Latest stable release
+- `pre-release`: each repository's floating pre-release tag
 
-| Module | Path | Deb package | Default |
-|--------|------|-------------|---------|
-| ocs2 | `src/ocs2_ros2` | `ros-jazzy-ocs2` | deb |
-| arms | `src/arms_ros2_control` | `ros-jazzy-arms-ros2-control-full` | deb |
-| common | `src/robot-descriptions-common` | `ros-jazzy-robot-descriptions-common` | deb |
-| CVTE driver | `src/cvte_ros2_control` | none (source) | always source |
-| CVTE description | `src/robot-descriptions-cvte` | none (source) | always source |
+arms deb variant (full / standard):
 
-**Submodule safety**: `init_repo.sh` only fast-forwards submodules on their current branch, never switches branches. Local changes are stashed and restored around the update; nothing is discarded, and the workspace branch is never modified.
+- With `latest` / `pre-release`, choose `ros-jazzy-arms-ros2-control-full` (default) or `ros-jazzy-arms-ros2-control` (standard).
+- With `conf`, read the arms variant from `deb_versions.conf` and offer a one-run switch (does not modify the config file).
 
-**Recommended starting point (core debs + build CVTE source only):**
+### Source version modes (no longer bound to a fixed tag)
+
+For initialization, switching to source, or "pull/update submodules only", source submodules support:
+
+1. **Current gitmodules pointer**: gitlink commit recorded by the superproject; fully reproducible.
+2. **Fixed tag from conf file**: fixed tag for the matching repository in `deb_versions.conf`; CVTE repositories without an entry fall back to the current pointer.
+3. **Latest release tag**: GitHub Latest stable tag; repositories without releases fall back to the current pointer.
+4. **Latest branch source**: latest commit on the branch configured in `.gitmodules` (`main` / `ros2`). Optionally check out a local branch (default: no switch, stay on detached HEAD).
+
+`quick_start.sh` only builds and launches; it does not fetch submodules.
+
+**Submodule update safety**: fixed versions (pointer / tag) are checked out as detached HEAD and never move local branches. Local modifications are stashed before updating and restored afterwards; nothing is wiped with `reset --hard`, and the workspace repository's own branch is never modified.
+
+> Note: arms debs depend on ocs2 / robot-descriptions-common debs. Switching ocs2 or common to source may cause `apt` to remove `arms-ros2-control-full`; switch arms to source as well, or reinstall the arms deb afterwards.
+
+**Recommended starting point for development (core modules as debs, only CVTE built from source):**
 
 ```bash
-./init_repo.sh                    # choose deb for ocs2/arms/common
+./init_repo.sh                    # Core modules as deb; choose channel and source version as needed
 source /opt/ros/jazzy/setup.bash
 ./quick_start.sh                  # 1) Build → 2) Real-hardware packages
 ```
 
-To modify `arms` / `ocs2` source, switch those modules to **source** (option 2 or re-run initialization) and build.
+To modify `arms` / `ocs2` source, switch the corresponding module to **source** in `init_repo.sh` option 2 (or re-run initialization), then rebuild.
 
-> Note: the `arms` deb depends on the `ocs2` / `robot-descriptions-common` debs. Switching `ocs2` or `common` to source may make `apt` remove `arms-ros2-control-full` as a dependency; switch `arms` to source too, or reinstall the `arms` deb afterward.
+## 3. Manual build and manual launch
 
-### 3. Update submodules
-
-```bash
-# Update CVTE description / driver (common in deb mode)
-git submodule update --remote src/robot-descriptions-cvte src/cvte_ros2_control
-
-# If arms etc. are source:
-# git submodule update --remote
-```
-
-### Directory layout
-
-```
-cvte-deploy-ws/
-├── init_repo.sh                  # initialize / source-deb switch
-├── quick_start.sh                # build and launch
-├── release.sh                    # field deb install / maintainer packaging
-├── deb_versions.conf             # core deb versions and repositories
-├── scripts/
-│   ├── install_core_debs.sh      # download/install core debs
-│   ├── uninstall_core_debs.sh    # uninstall core debs
-│   ├── lib_common.sh             # common helpers
-│   ├── lib_github.sh             # GitHub API / downloads
-│   ├── lib_deb.sh                # deb config / download / install
-│   └── lib_submodule.sh          # safe submodule updates
-└── src/
-    ├── robot-descriptions-cvte   # CVTE descriptions (carm_d3_description / carm_a3_description), always source
-    ├── cvte_ros2_control         # CARM D3 hardware interface plugin, always source
-    ├── arms_ros2_control         # controllers / commands / hardware interfaces (empty when deb is used)
-    ├── ocs2_ros2                 # OCS2 MPC framework (empty when deb is used)
-    └── robot-descriptions-common # shared robot components (empty when deb is used)
-```
-
-### Troubleshooting
-- Submodule clone/update failures: confirm access to the GitHub private repositories; HTTPS may require credentials or switching to SSH.
-- Network issues: retry or use a proxy.
-- Stale `install/` packages masking deb plugins: remove the stale install directory, then re-source `/opt/ros/jazzy/setup.bash` and the workspace `install/setup.bash`.
-- Cannot reach real hardware: check power, PC/controller subnet (`10.42.0.101/24`), ping, and that WebSocket port `8090` is not blocked.
-
----
-
-## C. Maintainers: release packaging (`release.sh`)
-
-Generate a field-ready zip on the development machine (packaging happens in a temporary directory and does **not** modify the current workspace):
+### Dependency install and manual build
 
 ```bash
-# With .git (the field machine can git pull script updates; larger)
+cd ~/cvte-deploy-ws
+source /opt/ros/jazzy/setup.bash
+rosdep install --from-paths src --ignore-src -r -y
+
+# Entry packages for simulation (only CVTE source when core modules come from debs)
+colcon build --packages-up-to \
+  carm_d3_description carm_a3_description \
+  --symlink-install
+
+# Entry packages for real hardware (explicitly includes the CVTE driver)
+colcon build --packages-up-to \
+  cvte_ros2_control carm_d3_description carm_a3_description \
+  --symlink-install
+```
+
+The build scope is computed automatically from the entry packages' dependency closure: only required core source packages and CVTE sources are built; unrelated `ocs2_ros2` examples/raisim packages are not built.
+
+### Manual simulation launch
+
+```bash
+source ~/cvte-deploy-ws/install/setup.bash
+
+# Model visualization
+ros2 launch robot_common_launch manipulator.launch.py robot:=carm_d3
+ros2 launch robot_common_launch manipulator.launch.py robot:=carm_a3
+
+# CARM D3 dual-arm simulation control
+ros2 launch ocs2_arm_controller demo.launch.py \
+  robot:=carm_d3 type:=dual hardware:=mock_components
+
+# CARM A3 single-arm simulation control
+ros2 launch ocs2_arm_controller demo.launch.py \
+  robot:=carm_a3 hardware:=mock_components
+```
+
+### Manual real-hardware launch
+
+```bash
+source ~/cvte-deploy-ws/install/setup.bash
+
+# Safe startup (PV, recommended for first connection)
+ros2 launch ocs2_arm_controller demo.launch.py \
+  robot:=carm_d3 type:=dual hardware:=real \
+  hardware_carm_device_ip:=10.42.0.101 \
+  hardware_arm_control_mode:=pv
+
+# Daily MIT mode
+ros2 launch ocs2_arm_controller demo.launch.py \
+  robot:=carm_d3 type:=dual hardware:=real \
+  hardware_carm_device_ip:=10.42.0.101 \
+  hardware_arm_control_mode:=mit
+```
+
+Other control mode: `hardware_arm_control_mode:=pf`.
+
+## 4. Release packaging (for maintainers)
+
+Create a zip for field deployment on the development machine (runs in a temporary directory and **does not modify the current workspace**):
+
+```bash
+# With .git (field can git pull / use init_repo to update scripts and kept sources; larger)
 ./release.sh --package
 
-# Without .git (plain snapshot, smaller; arch is required)
+# Without .git (snapshot only, smaller; architecture required)
 ./release.sh --package-no-git --arch amd64
 ./release.sh --package-no-git --arch arm64
 ```
 
-The interactive `./release.sh` menu provides:
-- **1) Download debs**: fetch into `.deb_cache/` per `deb_versions.conf`; matching cached debs are reused
-- **2) Install debs**: install from `.deb_cache/` (requires sudo)
-- **3) Uninstall debs**: reverse install order (requires sudo)
-- **4) Package zip (with .git)** / **5) Package zip (without .git, smaller)**
+Or run `./release.sh` interactively:
 
-The release package will:
-1. Keep `src/robot-descriptions-cvte` and `src/cvte_ros2_control` source; replace the other core submodules with placeholders (provided by debs)
-2. Download the latest core debs for the target architecture into `.deb_cache/` (reusing matching cache)
-3. Output `dist/cvte_deploy_ws_<time>_<arch>[_nogit].zip`
+- **1) Download deb dependencies**: fetch into `.deb_cache/` by release channel; reuse cached matching debs when present
+- **2) Install deb dependencies**: install from `.deb_cache/` (requires sudo)
+- **3) Uninstall debs**: uninstall in reverse order (requires sudo)
+- **4) Package release zip (with .git)**: select deb channel before packaging
+- **5) Package release zip (without .git, smaller)**: select architecture and deb channel before packaging
 
-### Packaging options
+The release package:
+
+1. Keeps `src/robot-descriptions-cvte` and `src/cvte_ros2_control` sources; other core submodules become placeholders (provided by debs)
+2. Downloads target-architecture core debs into `.deb_cache/` (reuses matching cache)
+3. Writes `dist/cvte_deploy_ws_<time>_<arch>[_nogit].zip`
+
+Additional packaging options:
 
 ```bash
 ./release.sh --download --channel conf
@@ -269,200 +352,119 @@ The release package will:
 ./release.sh --list
 ```
 
-- With a non-conf channel, the tag in the packaged `deb_versions.conf` is rewritten to that channel.
-- Release debs are downloaded from `github.com` direct links first; if a direct download is unavailable/fails, the script falls back to the GitHub API asset endpoint.
-- To update the retained source submodules on a machine with the .git zip:
+- Packaging with a non-conf channel rewrites the tags in the zip's `deb_versions.conf` to that channel (`latest` / `pre-release`).
+- Deb downloads prefer direct `github.com` URLs; if unavailable, they fall back to GitHub API asset downloads.
+- `--update-submodules` fetches the latest default-branch commits of kept submodules before packaging (default uses the currently checked-out versions); to update kept source submodules from an extracted package with `.git`, run `./init_repo.sh` → `5) 仅拉取/更新子模块`.
 
-```bash
-git pull --ff-only
-git submodule update --init -- src/robot-descriptions-cvte src/cvte_ros2_control
-```
+## 5. Troubleshooting
+
+- Submodule clone/update fails: verify access to the relevant GitHub repositories; HTTPS may require credentials or SSH; also check network/proxy.
+- Still on an old tag after updating: run `init_repo.sh` → `5) 仅拉取/更新子模块` and choose `4) Latest branch source`; to develop inside a submodule, also choose to switch to its branch.
+- Old source overlays masking system deb plugins in `install/`: delete the corresponding install directory, then re-source `/opt/ros/jazzy/setup.bash` and the workspace `install/setup.bash`.
+- Cannot connect to real hardware: verify arm power, PC and controller on the same subnet (`10.42.0.101/24`), ping works, and the firewall allows the WebSocket port (default `8090`).
+- GitHub API rate limit: set `GH_TOKEN` / `GITHUB_TOKEN`, or use the `conf` channel (fixed tag direct downloads, no API queries).
 
 ---
 
-## 1. Install RMW Zenoh C++
+# 4. External Control Interfaces (Topics / Services)
 
-Use RMW Zenoh on deployment machines to prevent DDS cross-talk from other devices on the LAN.
+This section describes how external ROS 2 nodes send **end-effector pose commands**, switch **FSM states**, and read feedback.
 
-* Install
-  ```bash
-  sudo apt install ros-jazzy-rmw-zenoh-cpp
-  ```
-* Shell configuration
-  ```bash
-  export RMW_IMPLEMENTATION=rmw_zenoh_cpp
-  ```
-* Temporarily disable Zenoh (back to default DDS) in the current shell:
-  ```bash
-  unset RMW_IMPLEMENTATION
-  ```
-* Permanently: remove the `export RMW_IMPLEMENTATION=rmw_zenoh_cpp` line from `~/.bashrc`
-* Launch files from `robot-descriptions-common` start a zenoh router automatically
+**Control pipeline**: external nodes publish target poses to the target topics; the controller's `PoseBasedReferenceManager` subscribes and converts them into OCS2 MPC target trajectories. **The controller must be in OCS2(3) state** for pose tracking.
 
-## 2. Build and simulation validation
+> Frames: CARM D3 base frame is `base_link`; left/right end effectors are `left_eef` / `right_eef`. CARM A3 end effector is `eef`.
 
-### 2.1 Dependencies
+## FSM state switching
 
-```bash
-cd ~/cvte-deploy-ws
-source /opt/ros/jazzy/setup.bash
-rosdep install --from-paths src --ignore-src -r -y
-```
+| Topic | Message type | Purpose |
+|-------|--------------|---------|
+| `/fsm_command` | `std_msgs/msg/Int32` | **Send state switch command** (1/2/3/4) |
+| `/fsm_state` | `std_msgs/msg/Int32` | **Read current FSM state** |
 
-### 2.2 Build (recommended: `quick_start.sh`)
-
-```bash
-cd ~/cvte-deploy-ws
-./quick_start.sh
-```
-
-- Select **`1) Build`**
-  - **`1) Simulation packages`**: CVTE description and any source core modules (`carm_d3_description` has an `exec_depend` on `cvte_ros2_control`, so `--packages-up-to` still builds the driver)
-  - **`2) Real-hardware packages`**: explicitly adds `cvte_ros2_control` on top of the simulation set
-
-> The build scope is auto-detected from real `package.xml` files under `src/`:
-> - Core module as **source** → built even if a deb is installed;
-> - Core module as **deb** (dir cleared) → skipped, provided by the deb;
-> - `cvte_ros2_control` and `robot-descriptions-cvte` are always source and always built.
-
-### 2.3 Simulation
-
-Visualize:
-
-```bash
-source ~/cvte-deploy-ws/install/setup.bash
-ros2 launch robot_common_launch manipulator.launch.py robot:=carm_d3
-# Single-arm A3:
-ros2 launch robot_common_launch manipulator.launch.py robot:=carm_a3
-```
-
-Launch control via `./quick_start.sh` → `2) Launch` → `1) CARM D3 dual-arm` → `1) Simulation`.
-
-Manual equivalents:
-
-```bash
-source ~/cvte-deploy-ws/install/setup.bash
-# CARM D3 dual-arm
-ros2 launch ocs2_arm_controller demo.launch.py robot:=carm_d3 type:=dual hardware:=mock_components
-# CARM A3 single-arm
-ros2 launch ocs2_arm_controller demo.launch.py robot:=carm_a3 hardware:=mock_components
-```
-
-### 2.4 Real hardware
-
-First verify the controller network:
-
-```bash
-ping -c 1 10.42.0.101
-```
-
-If unreachable, check power, cabling, and the PC subnet (controller default `10.42.0.101/24`).
-
-```bash
-cd ~/cvte-deploy-ws
-./quick_start.sh
-```
-
-Select `2) Launch` → `1) CARM D3 dual-arm` → `2) Real hardware` → control mode (`2) pv` recommended first) → controller IP.
-
-Manual equivalents:
-
-```bash
-source ~/cvte-deploy-ws/install/setup.bash
-# Safe bring-up (PV)
-ros2 launch ocs2_arm_controller demo.launch.py \
-  robot:=carm_d3 type:=dual hardware:=real \
-  hardware_carm_device_ip:=10.42.0.101 \
-  hardware_arm_control_mode:=pv
-# Daily MIT
-ros2 launch ocs2_arm_controller demo.launch.py \
-  robot:=carm_d3 type:=dual hardware:=real \
-  hardware_carm_device_ip:=10.42.0.101 \
-  hardware_arm_control_mode:=mit
-```
-
-## 3. External control interfaces
-
-External nodes publish target poses into target topics; the controller's `PoseBasedReferenceManager` converts them into OCS2 MPC target trajectories. **The controller must be in OCS2 (3) state** to track target poses.
-
-> Frames: CARM D3 base frame `base_link`; left/right end effectors `left_eef` / `right_eef`. A3 end effector `eef`.
-
-### 3.1 FSM state switching
-
-| Topic | Type | Purpose |
-|-------|------|---------|
-| `/fsm_command` | `std_msgs/msg/Int32` | Send state command (1/2/3/4) |
-| `/fsm_state` | `std_msgs/msg/Int32` | Read current FSM state |
+`/fsm_command` values:
 
 | Value | State | Description |
 |-------|-------|-------------|
 | `1` | HOME | Return home |
-| `2` | HOLD | Hold (pause) |
-| `3` | **OCS2** | **MPC tracks target poses** (required before pose commands) |
+| `2` | HOLD | Hold (equivalent to pause/e-stop) |
+| `3` | **OCS2** | **MPC target pose tracking** (required before sending pose commands) |
 | `4` | MOVEJ | Joint motion |
 
 ```bash
 ros2 topic pub -1 /fsm_command std_msgs/msg/Int32 "{data: 3}"
 ```
 
-### 3.2 Target pose topics
+## Target pose topics
 
-| Topic | Type | Purpose |
-|-------|------|---------|
-| `/left_target` | `geometry_msgs/msg/Pose` | Left-arm target pose (also used for single arm) |
-| `/left_target/stamped` | `geometry_msgs/msg/PoseStamped` | Left-arm target with TF and moveL interpolation |
-| `/right_target` | `geometry_msgs/msg/Pose` | Right-arm target pose (dual-arm) |
-| `/right_target/stamped` | `geometry_msgs/msg/PoseStamped` | Right-arm target with TF and moveL interpolation |
-| `/dual_target/stamped` | `nav_msgs/msg/Path` | Both arms at once: 2–3 poses, `[left, right]` or `[left, right, body]` |
-| `/target_path` | `nav_msgs/msg/Path` | Multi-point pose path (continuous trajectory) |
+| Topic | Message type | Purpose |
+|-------|--------------|---------|
+| `/left_target` | `geometry_msgs/msg/Pose` | Left arm target pose (also used by single-arm robots) |
+| `/left_target/stamped` | `geometry_msgs/msg/PoseStamped` | Left arm target pose with TF and moveL interpolation |
+| `/right_target` | `geometry_msgs/msg/Pose` | Right arm target pose (dual-arm mode) |
+| `/right_target/stamped` | `geometry_msgs/msg/PoseStamped` | Right arm target pose with TF and moveL interpolation |
+| `/dual_target/stamped` | `nav_msgs/msg/Path` | Set both arms: 2–3 poses, `[left, right]` or `[left, right, body]` |
+| `/target_path` | `nav_msgs/msg/Path` | Multi-pose path (continuous trajectory) |
 
-Prefer `*_target/stamped`: it supports frames, TF conversion, and smooth interpolation. Plain `*_target` (Pose) is ignored while moveL interpolation is active.
+- Prefer `*_target/stamped` for external nodes: supports target frames, automatic TF transforms, and smooth interpolation.
+- Plain `*_target` (Pose) messages are ignored while moveL interpolation is running.
 
-#### Velocity topics
+### Velocity command topics
 
-| Topic | Type | Purpose |
-|-------|------|---------|
-| `/left_target/twist` | `geometry_msgs/msg/Twist` | Left end-effector velocity (m/s, rad/s) |
-| `/right_target/twist` | `geometry_msgs/msg/Twist` | Right end-effector velocity (dual-arm) |
-| `/left_target/relative` | `geometry_msgs/msg/TwistStamped` | Left single relative move + moveL interpolation |
-| `/right_target/relative` | `geometry_msgs/msg/TwistStamped` | Right single relative move + moveL interpolation |
+| Topic | Message type | Purpose |
+|-------|--------------|---------|
+| `/left_target/twist` | `geometry_msgs/msg/Twist` | Left arm end-effector velocity (m/s, rad/s) |
+| `/right_target/twist` | `geometry_msgs/msg/Twist` | Right arm end-effector velocity (dual-arm mode) |
+| `/left_target/relative` | `geometry_msgs/msg/TwistStamped` | Left arm relative displacement with moveL interpolation |
+| `/right_target/relative` | `geometry_msgs/msg/TwistStamped` | Right arm relative displacement with moveL interpolation |
 
-- Velocity commands suit continuous/smooth motion; `*_target/relative` suits one-shot relative moves.
-- Safety: publishing all-zero twist (or 0.2 s without a new message) stops the arm.
-- Requires OCS2 (3) state.
+- Velocity commands suit continuous smooth motion; `*_target/relative` suits single relative moves.
+- Safety: all-zero twist (or no new message for 0.2 s) automatically stops the arm.
+- Requires OCS2(3) state as well.
 
-### 3.3 Incremental control (joystick/keyboard style)
+## Incremental control (joystick/keyboard style)
 
-| Topic | Type | Purpose |
-|-------|------|---------|
-| `/control_input` | `arms_ros2_control_msgs/msg/Inputs` | Incremental deltas `x/y/z/roll/pitch/yaw`; `target=1/2` selects left/right arm; `hand_command` controls grippers |
+| Topic | Message type | Purpose |
+|-------|--------------|---------|
+| `/control_input` | `arms_ros2_control_msgs/msg/Inputs` | Incremental control: `x/y/z/roll/pitch/yaw` increments; `target=1/2` selects left/right arm; `hand_command` controls gripper |
 
-Processed by `arms_target_manager` into `*_target`. Intended for small continuous adjustments, not absolute poses.
+Processed by `arms_target_manager` and converted to `*_target` messages. Suitable for continuous fine adjustment, **not** absolute pose commands.
 
-### 3.4 Feedback topics
+## Feedback topics
 
-| Topic | Type | Purpose |
-|-------|------|---------|
-| `/left_current_pose` | `geometry_msgs/msg/PoseStamped` | Current left end-effector pose |
-| `/right_current_pose` | `geometry_msgs/msg/PoseStamped` | Current right end-effector pose |
-| `/left_current_target` | `geometry_msgs/msg/PoseStamped` | Current left target pose |
-| `/right_current_target` | `geometry_msgs/msg/PoseStamped` | Current right target pose |
+| Topic | Message type | Purpose |
+|-------|--------------|---------|
+| `/left_current_pose` | `geometry_msgs/msg/PoseStamped` | Current left arm end-effector pose |
+| `/right_current_pose` | `geometry_msgs/msg/PoseStamped` | Current right arm end-effector pose |
+| `/left_current_target` | `geometry_msgs/msg/PoseStamped` | Current left arm target pose |
+| `/right_current_target` | `geometry_msgs/msg/PoseStamped` | Current right arm target pose |
 
-### 3.5 Gripper control (optional)
+## Gripper control (optional)
 
-| Topic | Type | Purpose |
-|-------|------|---------|
+| Topic | Message type | Purpose |
+|-------|--------------|---------|
 | `/left_gripper_controller/target_command` | `std_msgs/msg/Int32` | Left gripper: `0` close / `1` open |
-| `/left_gripper_controller/target_percent` | `std_msgs/msg/Float64` | Left gripper opening ratio (0–1) |
+| `/left_gripper_controller/target_percent` | `std_msgs/msg/Float64` | Left gripper open ratio (0–1) |
 | `/right_gripper_controller/target_command` | `std_msgs/msg/Int32` | Right gripper: `0` close / `1` open |
-| `/right_gripper_controller/target_percent` | `std_msgs/msg/Float64` | Right gripper opening ratio (0–1) |
+| `/right_gripper_controller/target_percent` | `std_msgs/msg/Float64` | Right gripper open ratio (0–1) |
 
-> Names and types above follow the running system (`ros2 topic/service/action list`); single-arm mode keeps only the left-arm topics.
+> Topic/service/action names and types are subject to the running system (`ros2 topic/service/action list`); single-arm mode only exposes left-arm topics.
 
-## 4. Submodules
+---
 
-- **arms_ros2_control** – generic robot control (`ocs2_arm_controller`, `arms_teleop`, etc.); deb: `arms-ros2-control-full`
-- **ocs2_ros2** – OCS2 ROS 2 port (MPC framework)
-- **robot-descriptions-common** – shared components (launch files, common descriptions, etc.)
-- **robot-descriptions-cvte** – CARM CVTE descriptions (`carm_d3_description` / `carm_a3_description`), always source
-- **cvte_ros2_control** – CARM D3 hardware interface plugin (`cvte_ros2_control/CarmHardwareInterface`), always source
+# 5. Install RMW Zenoh C++
+
+Deployment machines should use RMW Zenoh to avoid DDS message pollution from other devices on the LAN.
+
+```bash
+sudo apt install ros-jazzy-rmw-zenoh-cpp
+```
+
+Add to `~/.bashrc`:
+
+```bash
+export RMW_IMPLEMENTATION=rmw_zenoh_cpp
+```
+
+- To temporarily disable Zenoh (use default DDS), run `unset RMW_IMPLEMENTATION` in the terminal.
+- To permanently disable it, remove the `export RMW_IMPLEMENTATION=rmw_zenoh_cpp` line from `~/.bashrc`.
+- Launch files from `robot-descriptions-common` will automatically start a zenoh router.
